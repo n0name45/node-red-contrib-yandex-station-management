@@ -330,6 +330,13 @@ module.exports = function(RED) {
                 device.watchDog = setTimeout(() => {
                     if (typeof(device) != 'undefined' && typeof(device.ws) != 'undefined') {device.ws.close()}
                 }, 10000);
+                //прежний ping-интервал обязан быть снят: иначе после каждого
+                //переподключения старый интервал утекает и продолжает слать
+                //softwareVersion (N переподключений = N параллельных пингов).
+                //Сироту без ссылки не остановит ни reinit, ни деплой — только
+                //рестарт процесса. Станция в ответ на шторм пингов льёт
+                //состояния (единицы Mbps в обе стороны).
+                if (device.pingInterval) { clearInterval(device.pingInterval); device.pingInterval = undefined; }
                 device.pingInterval = setInterval(onPing,1500,device);
                 debugMessage(`${device.id}: Kill connection watchdog`);
                 clearTimeout(device.watchDogConn);
@@ -382,6 +389,11 @@ module.exports = function(RED) {
                 //debugMessage(`readyState: ${device.ws.readyState}`)
                 device.lastState = {};
                 clearTimeout(device.watchDog);
+                //пинги этой остановки: без этой строки интервал утекает — при
+                //следующем open ставится новый, а старый продолжает слать
+                //softwareVersion в текущее соединение (накопление N пингов за N
+                //переподключений; шторм пингов → станция льёт состояния Mbps'ами)
+                if (device.pingInterval) { clearInterval(device.pingInterval); device.pingInterval = undefined; }
                 //соединение, на котором станция ничего не сказала, считаем неудачей: каждая
                 //следующая подряд добавляет 30 с перед новой попыткой, максимум 5 минут.
                 //Раньше на 1000/4000/10000 подключались сразу, и молчащая станция стоила
@@ -712,10 +724,6 @@ module.exports = function(RED) {
         }
         function onPing(device) {
             if (device) {sendMessage(device.id, 'command', {payload: 'softwareVersion'});}
-        }
-
-        function onPing(device) {
-            sendMessage(device.id, 'command', {payload: 'softwareVersion'});
         }
         function getStatus(id) {
             let device = searchDeviceByID(id);
