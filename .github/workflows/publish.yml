@@ -39,3 +39,44 @@ jobs:
         run: npm pack --dry-run
       - name: Publish package
         run: npm publish --access public
+      - name: Update Node-RED Flow Library
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          package=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          library=https://flows.nodered.org
+          node_url="$library/node/$package"
+
+          # The public registry can lag behind a successful npm publish.
+          for attempt in {1..12}; do
+            latest=$(curl -fsS --max-time 8 "https://registry.npmjs.org/$package/latest" | jq -r '.version') || latest=
+            if [[ "$latest" == "$version" ]]; then
+              break
+            fi
+            sleep 5
+          done
+          if [[ "$latest" != "$version" ]]; then
+            echo "::error::npm did not report $package@$version as latest. Retry the refresh at $node_url after npm catches up."
+            exit 1
+          fi
+
+          response_file=$(mktemp)
+          trap 'rm -f "$response_file"' EXIT
+          status=$(curl -sS --max-time 45 --output "$response_file" --write-out '%{http_code}' \
+            --data-urlencode "module=$package" "$library/add/node")
+          response=$(<"$response_file")
+          case "$status:$response" in
+            "200:/node/$package?m="*|"400:Module already at latest version") ;;
+            *)
+              echo "::error::Node-RED Flow Library returned HTTP $status. Retry the refresh at $node_url."
+              exit 1
+              ;;
+          esac
+
+          page=$(curl -fsSL --max-time 15 "$node_url")
+          if [[ "$page" != *"<span class=\"flow-version\">$version</span>"* ]]; then
+            echo "::error::The Flow Library page does not show version $version. Check $node_url."
+            exit 1
+          fi
+          echo "Node-RED Flow Library lists $package@$version: $node_url"
