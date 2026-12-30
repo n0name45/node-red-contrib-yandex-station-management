@@ -26,13 +26,16 @@ function fixture() {
     const source = process.env.YANDEX_SOURCE || path.resolve(__dirname, '../nodes/yandex-login.js');
     const wsInstances = [];
     const emitters = {};
+    // active intervals (poll -> delay) so tests can assert nothing leaks
+    const intervals = new Map();
     const mocks = {
         'request-promise': () => Promise.resolve(JSON.stringify({ devices: [] })),
         'node-dns-sd': { discover: options => { calls.push(options); return discover(); } },
         'node-dns-sd/lib/dns-sd-parser': {},
         ws: class WebSocket {
-            constructor() { this.readyState = 1; wsInstances.push(this); }
-            on() {}
+            constructor() { this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+            on(event, fn) { this.handlers[event] = fn; }
+            send() {}
             terminate() { this.readyState = 3; this.terminated = true; }
             removeAllListeners() {}
         }
@@ -46,9 +49,10 @@ function fixture() {
         setInterval: (fn, delay, ...args) => {
             const poll = () => fn(...args);
             polls.push(poll);
+            intervals.set(poll, delay);
             return poll;
         },
-        clearInterval: () => {},
+        clearInterval: poll => { intervals.delete(poll); },
         setTimeout: () => 0,
         clearTimeout: () => {},
         console
@@ -72,7 +76,7 @@ function fixture() {
         auth: { needsPermission: () => () => {} }
     });
     return {
-        calls, polls, logs, wsInstances,
+        calls, polls, logs, wsInstances, intervals,
         create: id => new constructor({ id, debugFlag: true }),
         discover: fn => { discover = fn; },
         close: id => { if (emitters[id]) { emitters[id].emit('close'); } }
@@ -205,4 +209,41 @@ test('reinit is single-flight and severs the old socket', async () => {
     assert.equal(node.deviceList[0].reinitInFlight, false);
     assert.equal(f.wsInstances.length, 1);
     assert.equal(node.deviceList[0].ws, f.wsInstances[0]);
+});
+
+test('ping interval does not accumulate across reconnects (softwareVersion storm)', async () => {
+    const f = fixture();
+    const node = f.create('first');
+    node.deviceList.push({
+        id: 'dev1',
+        address: '192.0.2.231',
+        port: 1961,
+        glagol: { security: { server_private_key: 'k', server_certificate: 'c' } }
+    });
+    const pingCount = () => [...f.intervals.values()].filter(delay => delay === 1500).length;
+
+    // первое подключение: ровно один ping-интервал
+    node.reinitDevice('dev1', 'mgr1');
+    await tick();
+    const ws1 = node.deviceList[0].ws;
+    ws1.handlers.open();
+    assert.equal(pingCount(), 1, 'open sets exactly one ping interval');
+
+    // штатное закрытие: интервал снят (без этого сирота слала softwareVersion вечно)
+    ws1.handlers.close(1000, 'normal');
+    assert.equal(pingCount(), 0, 'close removes the ping interval');
+
+    // переподключение на новый сокет: снова ровно один, не два
+    node.reinitDevice('dev1', 'mgr2');
+    await tick();
+    const ws2 = node.deviceList[0].ws;
+    ws2.handlers.open();
+    assert.equal(pingCount(), 1, 'reopen sets exactly one interval, not two');
+
+    // close устаревшего сокета не трогает живое соединение и не плодит интервалы
+    ws1.handlers.close(1000, 'stale');
+    assert.equal(pingCount(), 1, 'stale socket close keeps the live interval');
+
+    ws2.handlers.close(1000, 'normal');
+    assert.equal(pingCount(), 0, 'live close removes the interval');
 });
